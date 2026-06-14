@@ -11,6 +11,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.spatial.distance import cdist
 
+try:
+    import japanize_matplotlib  # noqa: F401
+except ImportError:
+    japanize_matplotlib = None
+
 from .audio_preprocess import PreprocessedAudio, preprocess_audio
 from .score_utils import (
     beginner_feedback,
@@ -22,6 +27,8 @@ from .score_utils import (
 HOP_LENGTH = 256
 FRAME_LENGTH = 1024
 N_FFT = 1024
+
+plt.rcParams["axes.unicode_minus"] = False
 
 
 def analyze_pair(

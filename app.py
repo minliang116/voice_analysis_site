@@ -12,6 +12,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+try:
+    import japanize_matplotlib  # noqa: F401
+except ImportError:
+    japanize_matplotlib = None
+
 import utils.praat_style_analysis as praat_style_analysis_module
 from utils.export_utils import build_export_bundle, save_extended_analysis_outputs
 from utils.file_utils import (
@@ -20,7 +25,6 @@ from utils.file_utils import (
     load_word_list,
     resolve_site_path,
     save_analysis_result,
-    save_uploaded_audio_as_wav,
     save_user_info,
     timestamp_for_csv,
 )
@@ -35,7 +39,8 @@ from utils.ui_components import (
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = BASE_DIR.parent
 WORD_LIST_PATH = BASE_DIR / "dataset" / "word_list_212.csv"
-USER_AUDIO_DIR = BASE_DIR / "user_audio"
+NON_NATIVE_AUDIO_LIST_PATH = BASE_DIR / "dataset" / "non_native_audio_list.csv"
+SPEAKER_METADATA_PATH = BASE_DIR / "dataset" / "speaker_metadata.csv"
 S_FIXED_WAV_DIR = (
     PROJECT_ROOT
     / "professor_audio"
@@ -73,7 +78,6 @@ st.set_page_config(
     layout="wide",
 )
 
-plt.rcParams["font.family"] = ["Yu Gothic", "Meiryo", "MS Gothic"]
 plt.rcParams["axes.unicode_minus"] = False
 
 
@@ -126,6 +130,14 @@ def cached_word_list(csv_path: str, modified_time: float) -> pd.DataFrame:
     return load_word_list(csv_path)
 
 
+@st.cache_data(show_spinner=False)
+def cached_csv(csv_path: str, modified_time: float) -> pd.DataFrame:
+    """Small CSV loader for speaker metadata and non-native audio catalog."""
+
+    _ = modified_time
+    return pd.read_csv(csv_path, encoding="utf-8-sig").fillna("")
+
+
 def main() -> None:
     ensure_directories(BASE_DIR)
     init_session_state()
@@ -141,17 +153,20 @@ def main() -> None:
         st.session_state.status_message = ""
 
     words_df = load_words_or_stop()
-    s_fixed_map = build_s_fixed_map(S_FIXED_WAV_DIR)
-    sidebar = render_sidebar(words_df, s_fixed_map)
+    speaker_df = load_speaker_metadata_or_stop()
+    non_native_df = load_non_native_audio_catalog_or_stop()
+    sidebar = render_sidebar(words_df, speaker_df, non_native_df)
 
     selected_word = sidebar["selected_word"]
+    selected_non_native_audio = sidebar["non_native_audio"]
     native_path, native_label = resolve_native_audio(selected_word, sidebar["native_speaker"])
     learner_path, learner_label = render_main_cards(
         selected_word=selected_word,
         native_path=native_path,
         native_label=native_label,
-        learner_source=sidebar["learner_source"],
-        s_fixed_map=s_fixed_map,
+        non_native_audio=selected_non_native_audio,
+        fmin=sidebar["fmin"],
+        fmax=sidebar["fmax"],
     )
 
     update_analysis_key(
@@ -181,6 +196,7 @@ def main() -> None:
         native_label=native_label,
         learner_path=learner_path,
         learner_label=learner_label,
+        non_native_audio=selected_non_native_audio,
         graph_selection=sidebar["graph_selection"],
     )
 
@@ -218,12 +234,52 @@ def load_words_or_stop() -> pd.DataFrame:
     return df
 
 
-def render_sidebar(words_df: pd.DataFrame, s_fixed_map: dict[str, str]) -> dict[str, Any]:
+def load_speaker_metadata_or_stop() -> pd.DataFrame:
+    """Load speaker metadata for future language-level comparison."""
+
+    required = {"speaker_id", "native_language", "gender", "level"}
+    if not SPEAKER_METADATA_PATH.exists():
+        st.error(f"話者メタデータCSVが見つかりません: {SPEAKER_METADATA_PATH}")
+        st.stop()
+    try:
+        df = cached_csv(str(SPEAKER_METADATA_PATH), SPEAKER_METADATA_PATH.stat().st_mtime)
+    except Exception as exc:
+        st.error("speaker_metadata.csv を読み込めません。")
+        st.exception(exc)
+        st.stop()
+    missing = required - set(df.columns)
+    if missing:
+        st.error(f"speaker_metadata.csv の必須列が不足しています: {', '.join(sorted(missing))}")
+        st.stop()
+    return df
+
+
+def load_non_native_audio_catalog_or_stop() -> pd.DataFrame:
+    """Load non-native audio catalog and validate required columns."""
+
+    required = {"word", "hiragana", "non_native_audio_path", "speaker_id", "native_language", "gender"}
+    if not NON_NATIVE_AUDIO_LIST_PATH.exists():
+        st.error(f"非ネイティブ音声リストCSVが見つかりません: {NON_NATIVE_AUDIO_LIST_PATH}")
+        st.stop()
+    try:
+        df = cached_csv(str(NON_NATIVE_AUDIO_LIST_PATH), NON_NATIVE_AUDIO_LIST_PATH.stat().st_mtime)
+    except Exception as exc:
+        st.error("non_native_audio_list.csv を読み込めません。")
+        st.exception(exc)
+        st.stop()
+    missing = required - set(df.columns)
+    if missing:
+        st.error(f"non_native_audio_list.csv の必須列が不足しています: {', '.join(sorted(missing))}")
+        st.stop()
+    return df
+
+
+def render_sidebar(words_df: pd.DataFrame, speaker_df: pd.DataFrame, non_native_df: pd.DataFrame) -> dict[str, Any]:
     """サイドバーに、単語選択・話者設定・分析開始・グラフ選択をまとめる。"""
 
     with st.sidebar:
         st.header("分析設定")
-        st.caption(f"212語CSV: {len(words_df)}語 / S_fixed_wav: {len(s_fixed_map)}音声")
+        st.caption(f"212語CSV: {len(words_df)}語 / 非ネイティブ音声: {len(non_native_df)}件")
 
         search = st.text_input("単語検索", placeholder="例: あさひ / WN1ではなく単語名で検索")
         filtered = filter_words(words_df, search)
@@ -254,11 +310,9 @@ def render_sidebar(words_df: pd.DataFrame, s_fixed_map: dict[str, str]) -> dict[
             "話者選択（ネイティブ）",
             ["男性 SP104（CSV基準音声）", "女性 SP950（同じWN番号）"],
         )
-        learner_source = st.radio(
-            "非ネイティブ音声",
-            ["S_fixed_wavから自動選択", "WAVアップロード"],
-            horizontal=False,
-        )
+
+        word_audio_df = filter_non_native_audio_by_word(non_native_df, selected_word)
+        selected_non_native_audio = render_non_native_audio_selectors(word_audio_df, speaker_df)
 
         pitch_profile = st.radio(
             "Pitch範囲",
@@ -279,13 +333,22 @@ def render_sidebar(words_df: pd.DataFrame, s_fixed_map: dict[str, str]) -> dict[
         max_frequency = float(
             st.slider("スペクトログラム周波数上限（Hz）", min_value=2000, max_value=10000, value=5000, step=500)
         )
+        st.caption(
+            "表示する周波数の上限です。一般的な日本語発音分析では、"
+            "男性は5000Hz、女性は6000〜8000Hz程度がよく使われます。"
+        )
+        with st.expander("周波数上限とは？"):
+            st.write("周波数とは、音の高さや細かさを表す値で、単位はHzです。")
+            st.write("スペクトログラムは、音に含まれる周波数成分が時間とともにどう変化するかを示す図です。")
+            st.write("周波数上限を変えると、図に表示する音の成分の範囲を調整できます。")
+            st.write("母音の大まかな特徴は低〜中周波に出やすく、子音、とくに摩擦音や破擦音の分析では高周波成分も重要です。")
         graph_selection = st.multiselect("表示するグラフ", GRAPH_OPTIONS, default=GRAPH_OPTIONS)
         analysis_clicked = stretch_button("分析開始", button_type="primary")
 
     return {
         "selected_word": selected_word,
         "native_speaker": native_speaker,
-        "learner_source": learner_source,
+        "non_native_audio": selected_non_native_audio,
         "fmin": fmin,
         "fmax": fmax,
         "max_frequency": max_frequency,
@@ -307,13 +370,80 @@ def filter_words(words_df: pd.DataFrame, search: str) -> pd.DataFrame:
     return words_df[mask].copy()
 
 
+def filter_non_native_audio_by_word(df: pd.DataFrame, selected_word: dict[str, Any]) -> pd.DataFrame:
+    """After word selection, keep only non-native recordings of the same word."""
+
+    target_keys = {
+        normalize_audio_label(selected_word["word"]),
+        normalize_audio_label(selected_word["hiragana"]),
+    }
+    word_keys = df["word"].astype(str).map(normalize_audio_label)
+    hiragana_keys = df["hiragana"].astype(str).map(normalize_audio_label)
+    filtered = df[word_keys.isin(target_keys) | hiragana_keys.isin(target_keys)].copy()
+    return filtered.reset_index(drop=True)
+
+
+def render_non_native_audio_selectors(word_audio_df: pd.DataFrame, speaker_df: pd.DataFrame) -> dict[str, Any] | None:
+    """Render non-native speaker and audio selectors in the sidebar."""
+
+    st.subheader("比較する非ネイティブ音声")
+    if word_audio_df.empty:
+        st.warning("選択単語に対応する非ネイティブ音声が non_native_audio_list.csv にありません。")
+        return None
+
+    speaker_options: dict[str, str] = {}
+    for speaker_id in sorted(word_audio_df["speaker_id"].astype(str).unique()):
+        meta = speaker_metadata_for(speaker_df, word_audio_df, speaker_id)
+        speaker_options[f"{speaker_id}（{meta['native_language']}）"] = speaker_id
+
+    speaker_label = st.selectbox("非ネイティブ話者", list(speaker_options.keys()))
+    speaker_id = speaker_options[speaker_label]
+    speaker_audio_df = word_audio_df[word_audio_df["speaker_id"].astype(str) == speaker_id].reset_index(drop=True)
+
+    audio_options: dict[str, int] = {}
+    for index, row in speaker_audio_df.iterrows():
+        path = resolve_non_native_audio_path(row["non_native_audio_path"])
+        audio_options[path.name] = int(index)
+
+    audio_label = st.selectbox("非ネイティブ音声", list(audio_options.keys()))
+    selected = speaker_audio_df.loc[audio_options[audio_label]].to_dict()
+    selected.update(speaker_metadata_for(speaker_df, word_audio_df, str(selected["speaker_id"])))
+    return selected
+
+
+def speaker_metadata_for(speaker_df: pd.DataFrame, audio_df: pd.DataFrame, speaker_id: str) -> dict[str, str]:
+    """Return speaker metadata, falling back to the audio catalog row."""
+
+    meta_rows = speaker_df[speaker_df["speaker_id"].astype(str) == speaker_id]
+    if not meta_rows.empty:
+        row = meta_rows.iloc[0]
+        return {
+            "speaker_id": str(row.get("speaker_id", speaker_id)),
+            "native_language": str(row.get("native_language", "")),
+            "gender": str(row.get("gender", "")),
+            "level": str(row.get("level", "")),
+        }
+
+    audio_rows = audio_df[audio_df["speaker_id"].astype(str) == speaker_id]
+    if not audio_rows.empty:
+        row = audio_rows.iloc[0]
+        return {
+            "speaker_id": speaker_id,
+            "native_language": str(row.get("native_language", "")),
+            "gender": str(row.get("gender", "")),
+            "level": "",
+        }
+    return {"speaker_id": speaker_id, "native_language": "未入力", "gender": "未入力", "level": ""}
+
+
 def render_main_cards(
     *,
     selected_word: dict[str, Any],
     native_path: Path,
     native_label: str,
-    learner_source: str,
-    s_fixed_map: dict[str, str],
+    non_native_audio: dict[str, Any] | None,
+    fmin: float,
+    fmax: float,
 ) -> tuple[Path | None, str]:
     """メイン画面のカード類を表示し、現在使う非ネイティブ音声パスを返す。"""
 
@@ -321,14 +451,12 @@ def render_main_cards(
     render_user_info_card()
 
     learner_path, learner_label = resolve_learner_audio(
-        selected_word=selected_word,
-        learner_source=learner_source,
-        s_fixed_map=s_fixed_map,
+        non_native_audio=non_native_audio,
     )
 
     col1, col2 = st.columns([1, 1])
     with col1:
-        render_selected_word_card(selected_word, native_path, native_label, learner_path, learner_label)
+        render_selected_word_card(selected_word, native_path, native_label, learner_path, learner_label, non_native_audio, fmin, fmax)
     with col2:
         render_audio_playback_card(native_path, learner_path)
 
@@ -400,59 +528,14 @@ def resolve_native_audio(selected_word: dict[str, Any], native_speaker: str) -> 
 
 def resolve_learner_audio(
     *,
-    selected_word: dict[str, Any],
-    learner_source: str,
-    s_fixed_map: dict[str, str],
+    non_native_audio: dict[str, Any] | None,
 ) -> tuple[Path | None, str]:
-    """S_fixed_wav自動対応、またはアップロード音声を現在の学習者音声にする。"""
+    """Resolve the user-selected non-native audio row."""
 
-    if learner_source == "S_fixed_wavから自動選択":
-        path_text = find_s_fixed_audio(selected_word, s_fixed_map)
-        if not path_text:
-            st.warning(
-                "S_fixed_wav にこの単語の非ネイティブ音声がありません。"
-                "この単語を分析する場合は、サイドバーで「WAVアップロード」を選んでください。"
-            )
-            return None, "未選択"
-        path = Path(path_text)
-        return path, f"S_fixed_wav / {path.name}"
-
-    uploaded_file = st.file_uploader(
-        "非ネイティブ音声のWAVファイルをアップロードしてください",
-        type=["wav"],
-        key=f"learner_upload_{st.session_state.selected_word_key}",
-    )
-    if uploaded_file is None:
-        if st.session_state.uploaded_learner_path:
-            existing = Path(st.session_state.uploaded_learner_path)
-            if existing.exists():
-                return existing, f"アップロード済み / {existing.name}"
-        return None, "未アップロード"
-
-    audio_bytes = uploaded_file.getvalue()
-    uploaded_hash = hashlib.sha256(audio_bytes).hexdigest()
-    st.audio(audio_bytes, format="audio/wav")
-
-    if uploaded_hash != st.session_state.uploaded_audio_hash:
-        try:
-            saved_path = save_uploaded_audio_as_wav(
-                uploaded_file,
-                USER_AUDIO_DIR,
-                st.session_state.user_info.get("名前", "unknown"),
-                selected_word["word"],
-            )
-        except Exception as exc:
-            st.error("アップロード音声の保存に失敗しました。WAVファイルか確認してください。")
-            st.exception(exc)
-            return None, "保存失敗"
-
-        st.session_state.uploaded_audio_hash = uploaded_hash
-        st.session_state.uploaded_learner_path = str(saved_path)
-        clear_analysis_state()
-        st.success(f"アップロード音声を保存しました: {saved_path.name}")
-
-    saved = Path(st.session_state.uploaded_learner_path)
-    return saved if saved.exists() else None, f"アップロード / {saved.name}"
+    if non_native_audio is None:
+        return None, "未選択"
+    path = resolve_non_native_audio_path(non_native_audio["non_native_audio_path"])
+    return path, path.name
 
 
 def render_selected_word_card(
@@ -461,6 +544,9 @@ def render_selected_word_card(
     native_label: str,
     learner_path: Path | None,
     learner_label: str,
+    non_native_audio: dict[str, Any] | None,
+    fmin: float,
+    fmax: float,
 ) -> None:
     """選択中の単語と音声ファイルを表示するカード。"""
 
@@ -474,9 +560,16 @@ def render_selected_word_card(
         if not native_path.exists():
             st.warning("ネイティブ音声ファイルが見つかりません。CSVまたは話者設定を確認してください。")
 
-        st.write(f"非ネイティブ音声: `{learner_label}`")
+        st.write("比較する非ネイティブ音声")
         if learner_path is not None:
-            st.caption(short_path(learner_path))
+            speaker_id, native_language, gender = non_native_display_info(non_native_audio, learner_path)
+            preview = non_native_audio_preview(learner_path, fmin, fmax)
+            st.write(f"ファイル名: `{learner_path.name}`")
+            st.write(f"話者ID: `{speaker_id}`")
+            st.write(f"母語: `{native_language}`")
+            st.write(f"性別: `{gender}`")
+            st.write(f"Duration: `{format_float(preview.get('duration'), ' 秒')}`")
+            st.write(f"平均F0: `{format_float(preview.get('mean_f0'), ' Hz')}`")
             if not learner_path.exists():
                 st.warning("非ネイティブ音声ファイルが見つかりません。")
 
@@ -488,7 +581,7 @@ def render_audio_playback_card(native_path: Path, learner_path: Path | None) -> 
         st.subheader("音声再生")
         st.write("ネイティブ音声")
         render_audio_file(native_path)
-        st.write("非ネイティブ音声")
+        st.write("比較する非ネイティブ音声")
         if learner_path is None:
             st.info("非ネイティブ音声がまだ選択されていません。")
         else:
@@ -584,6 +677,7 @@ def render_analysis_result_area(
     native_label: str,
     learner_path: Path | None,
     learner_label: str,
+    non_native_audio: dict[str, Any] | None,
     graph_selection: list[str],
 ) -> None:
     """分析結果を単一の固定プレースホルダーへ表示する。"""
@@ -600,7 +694,7 @@ def render_analysis_result_area(
             native_path=native_path,
             learner_path=learner_path,
             learner_label=learner_label,
-            user_info=st.session_state.user_info,
+            user_info=export_user_info_for_non_native(non_native_audio, learner_path),
             analysis_datetime=st.session_state.analysis_time or timestamp_for_csv(),
         )
         render_result_summary_cards(result)
@@ -861,31 +955,6 @@ def build_analysis_result_row(
     }
 
 
-def build_s_fixed_map(directory: Path) -> dict[str, str]:
-    """S_fixed_wav内のファイル名から、ひらがな -> wavパスの対応表を作る。"""
-
-    if not directory.exists():
-        return {}
-    mapping: dict[str, str] = {}
-    for wav_path in sorted(directory.glob("*.wav")):
-        key = normalize_audio_label(wav_path.stem)
-        mapping[key] = str(wav_path)
-    return mapping
-
-
-def find_s_fixed_audio(selected_word: dict[str, Any], s_fixed_map: dict[str, str]) -> str | None:
-    """単語またはひらがなに一致するS_fixed_wavを探す。"""
-
-    candidates = [
-        normalize_audio_label(selected_word["hiragana"]),
-        normalize_audio_label(selected_word["word"]),
-    ]
-    for key in candidates:
-        if key in s_fixed_map:
-            return s_fixed_map[key]
-    return None
-
-
 def normalize_audio_label(text: str) -> str:
     """濁点の合成違い、（ソ）などの話者記号、空白を取り除いて比較する。"""
 
@@ -894,6 +963,29 @@ def normalize_audio_label(text: str) -> str:
     normalized = normalized.replace("（ソ）", "").replace("(ソ)", "")
     normalized = re.sub(r"\s+", "", normalized)
     return normalized
+
+
+def resolve_non_native_audio_path(path_text: str | Path) -> Path:
+    """Resolve catalog paths from app-relative, project-relative, or absolute paths."""
+
+    raw = Path(str(path_text))
+    candidates = [raw] if raw.is_absolute() else [
+        BASE_DIR / raw,
+        PROJECT_ROOT / raw,
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+
+    target_key = normalize_audio_label(raw.stem)
+    search_dirs = [candidate.parent for candidate in candidates] + [S_FIXED_WAV_DIR]
+    for directory in search_dirs:
+        if not directory.exists():
+            continue
+        for wav_path in directory.glob("*.wav"):
+            if normalize_audio_label(wav_path.stem) == target_key:
+                return wav_path
+    return candidates[0]
 
 
 def build_selected_word_key(selected_word: dict[str, Any]) -> str:
@@ -949,6 +1041,66 @@ def short_path(path: Path) -> str:
         return str(path.resolve().relative_to(PROJECT_ROOT.resolve()))
     except Exception:
         return str(path)
+
+
+def non_native_display_info(non_native_audio: dict[str, Any] | None, path: Path) -> tuple[str, str, str]:
+    """UI表示用に、選択された非ネイティブ音声の話者情報を返す。"""
+
+    user = st.session_state.user_info
+    speaker_id = str((non_native_audio or {}).get("speaker_id", "")).strip() or str(user.get("話者ID", "")).strip()
+    native_language = str((non_native_audio or {}).get("native_language", "")).strip() or str(user.get("母語", "")).strip()
+    gender = str((non_native_audio or {}).get("gender", "")).strip() or str(user.get("性別", "")).strip()
+    path_text = str(path)
+
+    if not speaker_id:
+        speaker_id = "S001" if "S_fixed_wav" in path_text else "unknown"
+    if not native_language:
+        native_language = "Chinese" if "chinese_speakers" in path_text else "未入力"
+    if not gender or gender == "未回答":
+        gender = "male" if "\\male\\" in path_text or "/male/" in path_text else "未入力"
+    return speaker_id, native_language, gender
+
+
+def export_user_info_for_non_native(non_native_audio: dict[str, Any] | None, path: Path | None) -> dict[str, Any]:
+    """Merge selected speaker metadata into export user_info."""
+
+    user_info = dict(st.session_state.user_info)
+    if non_native_audio:
+        user_info["話者ID"] = str(non_native_audio.get("speaker_id", "")).strip() or user_info.get("話者ID", "")
+        user_info["母語"] = str(non_native_audio.get("native_language", "")).strip() or user_info.get("母語", "")
+        user_info["性別"] = str(non_native_audio.get("gender", "")).strip() or user_info.get("性別", "")
+    elif path:
+        speaker_id, native_language, gender = non_native_display_info(None, path)
+        user_info["話者ID"] = speaker_id
+        user_info["母語"] = native_language
+        user_info["性別"] = gender
+    return user_info
+
+
+@st.cache_data(show_spinner=False)
+def cached_non_native_preview(path_text: str, fmin: float, fmax: float, modified_time: float) -> dict[str, float]:
+    """Calculate a light preview for the selected non-native audio."""
+
+    _ = modified_time
+    audio = praat_style_analysis_module.preprocess_audio(path_text, target_sr=TARGET_SR)
+    _, f0 = praat_style_analysis_module.extract_pitch(audio, fmin=fmin, fmax=fmax)
+    stats = praat_style_analysis_module.f0_statistics(f0)
+    return {
+        "duration": audio.original_duration,
+        "voiced_duration": audio.active_duration,
+        "mean_f0": stats["mean"],
+    }
+
+
+def non_native_audio_preview(path: Path, fmin: float, fmax: float) -> dict[str, float]:
+    """Return duration and mean F0 for the selected comparison audio."""
+
+    if not path.exists():
+        return {"duration": float("nan"), "voiced_duration": float("nan"), "mean_f0": float("nan")}
+    try:
+        return cached_non_native_preview(str(path), float(fmin), float(fmax), path.stat().st_mtime)
+    except Exception:
+        return {"duration": float("nan"), "voiced_duration": float("nan"), "mean_f0": float("nan")}
 
 
 def format_float(value: Any, suffix: str = "") -> str:

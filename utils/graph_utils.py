@@ -9,25 +9,18 @@ if hasattr(matplotlib, "use"):
 
 import librosa
 import librosa.display
-from matplotlib import font_manager
 import matplotlib.pyplot as plt
 import numpy as np
 
-
-JP_FONT_CANDIDATES = [
-    "Yu Gothic",
-    "Meiryo",
-    "MS Gothic",
-    "Noto Sans CJK JP",
-    "IPAexGothic",
-    "DejaVu Sans",
-]
+try:
+    import japanize_matplotlib  # noqa: F401
+except ImportError:
+    japanize_matplotlib = None
 
 
 def setup_japanese_font() -> None:
     """Configure matplotlib so Japanese labels do not become tofu boxes."""
 
-    plt.rcParams["font.family"] = [_select_font()]
     plt.rcParams["axes.unicode_minus"] = False
 
 
@@ -232,12 +225,3 @@ def _normalize_for_plot(y: np.ndarray) -> np.ndarray:
         return y
     return y / max_abs
 
-
-def _select_font() -> str:
-    """Return the first installed Japanese-capable font candidate."""
-
-    installed = {font.name for font in font_manager.fontManager.ttflist}
-    for candidate in JP_FONT_CANDIDATES:
-        if candidate in installed:
-            return candidate
-    return "DejaVu Sans"

@@ -43,6 +43,41 @@ word,hiragana,native_audio_path
 
 `native_audio_path` は `voice_analysis_site` フォルダから見た相対パス、または絶対パスで指定できます。現在の初期CSVでは `native_audio/male/WN1.wav` のようにWN番号の音声を参照します。
 
+## 4.1 非ネイティブ音声CSVの形式
+
+非ネイティブ音声は、単語から自動的に1件選ぶのではなく、以下のCSVで管理します。
+
+```text
+dataset/non_native_audio_list.csv
+```
+
+形式は以下です。
+
+```csv
+word,hiragana,non_native_audio_path,speaker_id,native_language,gender
+朝日,あさひ,S_fixed_wav/S001/あさひ.wav,S001,Chinese,male
+昔,むかし,S_fixed_wav/S001/むかし.wav,S001,Chinese,male
+朝日,あさひ,S_fixed_wav/S002/あさひ.wav,S002,Korean,female
+```
+
+画面では、まず212語から単語を選び、その単語に対応する非ネイティブ音声だけを候補として表示します。その後、非ネイティブ話者と音声ファイルをユーザーが選択します。
+
+話者情報は以下で管理します。
+
+```text
+dataset/speaker_metadata.csv
+```
+
+形式は以下です。
+
+```csv
+speaker_id,native_language,gender,level
+S001,Chinese,male,intermediate
+S002,Korean,female,advanced
+```
+
+この構成にしておくことで、中国語話者比較、韓国語話者比較、母語別分析、話者ランキング、母語別誤り傾向の分析を追加しやすくなります。
+
 ## 5. Praat風分析方法
 
 分析前に以下の前処理を行います。
@@ -187,7 +222,7 @@ voice_analysis_site/
 
 ### 日本語が文字化けする
 
-Windowsでは `Yu Gothic`、`Meiryo`、`MS Gothic` をmatplotlibの候補に設定しています。文字化けする場合は、Windowsの日本語フォントが利用できるか確認してください。
+Streamlit CloudにはWindowsの `Yu Gothic` や `Meiryo` がないため、`japanize-matplotlib` を使って日本語フォントを設定しています。文字化けする場合は、`requirements.txt` に `japanize-matplotlib` が入っているか確認してください。
 
 ### 音声ファイルが見つからない
 
